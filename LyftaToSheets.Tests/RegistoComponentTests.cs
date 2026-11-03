@@ -130,6 +130,41 @@ public class RegistoComponentTests
         }
     }
 
+    /// <summary>Uma semana sem sincronizar -> o mesmo treino tem DUAS propostas (semanas 31 e 32). A UI
+    /// acompanha o progresso por <see cref="TreinoPreview.Chave"/> (treino|semana), por isso as duas
+    /// aparecem, sao ambas gravadas e cada uma fica na sua semana.</summary>
+    [Fact]
+    public void DuasPropostasDoMesmoTreino_MostraAmbasEGravaCadaUmaNaSuaSemana()
+    {
+        var gateway = FakeSheetsGateway.GrelhaGrande(numBlocos: 1, nomesExercicios: DoisExercicios, semanasPreenchidas: 30);
+        var lyfta = new FakeLyftaClient
+        {
+            Workouts =
+            {
+                WorkoutTreinoA(id: 15, data: "2025-10-15"),
+                WorkoutTreinoA(id: 22, data: "2025-10-22"),
+                WorkoutTreinoA(id: 30, data: "2025-10-30"),
+            }
+        };
+        var syncState = new FakeSyncStateStore();
+        syncState.Definir("TREINO A", semana: 30, workoutId: 15, workoutData: "2025-10-15");
+        var (ctx, _, _, _) = CriarContexto(gateway, lyfta, syncState);
+        using (ctx)
+        {
+            var cut = ctx.Render<Registo>();
+            cut.Find("button.cta").Click();
+
+            Assert.Contains("Semana 31", cut.Markup);
+            Assert.Contains("Semana 32", cut.Markup);
+            Assert.Contains("Confirmar e escrever 2 treinos", cut.Find("button.btn-primario").TextContent);
+
+            cut.Find("button.btn-primario").Click();
+
+            Assert.Equal(new[] { (22L, 31), (30L, 32) }, syncState.Registos.Select(r => (r.workoutId, r.semana)));
+            Assert.Contains("2 treinos sincronizados", cut.Markup);
+        }
+    }
+
     [Fact]
     public void ZeroPropostas_MostraTudoEmDiaEmVezDoEcraDeConfirmacao()
     {

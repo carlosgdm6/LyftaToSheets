@@ -44,16 +44,10 @@ public sealed class MesocicloService
             .ToList();
     }
 
-    /// <summary>Lê a folha uma vez e devolve, por treino, os exercícios e a próxima semana a preencher
-    /// (= última semana com dados + 1). Não escreve nada.
-    ///
-    /// <paramref name="semanasAVerificar"/> (opcional) pede para também confirmar, por treino, se uma
-    /// semana específica (a que o estado de sincronização local diz que já foi escrita) ainda tem
-    /// mesmo dados agora na folha — ver <see cref="TreinoImport.SemanaVerificadaPreenchida"/>. Usado
-    /// pelo ImportService para nunca confiar cegamente na memória local da app: se o utilizador
-    /// apagar a célula à mão, a próxima sincronização deve voltar a propor esse treino.</summary>
-    public async Task<IReadOnlyList<TreinoImport>> LerParaImportacaoAsync(
-        IReadOnlyDictionary<string, int>? semanasAVerificar = null, CancellationToken ct = default)
+    /// <summary>Lê a folha uma vez e devolve, por treino, os exercícios, a próxima semana a preencher
+    /// (= última semana com dados + 1) e o que está escrito em cada semana preenchida — ver
+    /// <see cref="TreinoImport.ValoresPorSemana"/>. Não escreve nada.</summary>
+    public async Task<IReadOnlyList<TreinoImport>> LerParaImportacaoAsync(CancellationToken ct = default)
     {
         _log.LogInformation("Sheets: a ler a folha...");
         var rows = await _gateway.LerLinhasAsync(ct);
@@ -61,19 +55,12 @@ public sealed class MesocicloService
         _log.LogInformation("Sheets: {Count} linhas lidas, {Blocos} blocos de treino encontrados.", rows.Count, blocos.Count);
 
         var resultado = blocos
-            .Select(b =>
+            .Select(b => new TreinoImport
             {
-                bool? aindaPreenchida = semanasAVerificar is not null && semanasAVerificar.TryGetValue(b.Nome, out var semana)
-                    ? b.Exercicios.Any(ex => SheetGridParser.ObterValor(rows, ex.Linha, SheetGridParser.ColunaDaSemana(semana)) is not null)
-                    : null;
-
-                return new TreinoImport
-                {
-                    Nome = b.Nome,
-                    Exercicios = MapExercicios(b.Exercicios),
-                    ProximaSemana = SheetGridParser.ProximaSemanaVazia(rows, b.Exercicios),
-                    SemanaVerificadaPreenchida = aindaPreenchida
-                };
+                Nome = b.Nome,
+                Exercicios = MapExercicios(b.Exercicios),
+                ProximaSemana = SheetGridParser.ProximaSemanaVazia(rows, b.Exercicios),
+                ValoresPorSemana = LerValoresPorSemana(rows, b.Exercicios)
             })
             .ToList();
 
@@ -153,6 +140,24 @@ public sealed class MesocicloService
         _log.LogInformation("Sheets: a gravar {Count} células na semana {Semana}...", lista.Count, semana);
         await _gateway.GravarLoteAsync(lista, ct);
         _log.LogInformation("Sheets: gravado com sucesso.");
+    }
+
+    private static Dictionary<int, IReadOnlyDictionary<int, string>> LerValoresPorSemana(
+        IReadOnlyList<IList<object>> rows, IReadOnlyList<ExercicioBruto> exercicios)
+    {
+        var resultado = new Dictionary<int, IReadOnlyDictionary<int, string>>();
+        for (int semana = 1; semana <= SheetGridParser.MaxSemanas; semana++)
+        {
+            int col = SheetGridParser.ColunaDaSemana(semana);
+            var valores = new Dictionary<int, string>();
+            foreach (var ex in exercicios)
+            {
+                var v = SheetGridParser.ObterValor(rows, ex.Linha, col);
+                if (v is not null) valores[ex.Linha] = v.Trim();
+            }
+            if (valores.Count > 0) resultado[semana] = valores;
+        }
+        return resultado;
     }
 
     private static List<Exercicio> MapExercicios(IReadOnlyList<ExercicioBruto> exercicios)

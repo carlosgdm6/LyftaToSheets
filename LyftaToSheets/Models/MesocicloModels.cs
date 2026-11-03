@@ -23,11 +23,12 @@ public sealed record TreinoImport
     public required IReadOnlyList<Exercicio> Exercicios { get; init; }
     public required int ProximaSemana { get; init; }
 
-    /// <summary>Se foi pedido para confirmar uma semana específica (a que o estado de sincronização
-    /// guardado diz que já foi escrita), diz se essa célula ainda tem mesmo dados agora — null se
-    /// não foi pedida nenhuma verificação. Permite à app não confiar cegamente na sua própria
-    /// memória: se o utilizador apagar a célula à mão, a próxima sincronização volta a propô-la.</summary>
-    public bool? SemanaVerificadaPreenchida { get; init; }
+    /// <summary>O que está escrito agora na folha, só para as semanas com algum dado: semana → (linha
+    /// → valor). Permite à app não confiar cegamente na sua própria memória local — confirma na folha
+    /// se uma semana registada ainda tem dados (o utilizador pode tê-la apagado à mão) e que workouts
+    /// já lá estão escritos (por esta ou por outra instância da app).</summary>
+    public IReadOnlyDictionary<int, IReadOnlyDictionary<int, string>> ValoresPorSemana { get; init; }
+        = new Dictionary<int, IReadOnlyDictionary<int, string>>();
 }
 
 /// <summary>Uma linha de pré-visualização: o que vai ser escrito numa célula.</summary>
@@ -48,6 +49,10 @@ public sealed record TreinoPreview
     public required long LyftaWorkoutId { get; init; }     // identidade do workout — usado para registar o estado de sincronização após gravar
     public required IReadOnlyList<LinhaPreview> Linhas { get; init; }
     public required IReadOnlyList<string> Avisos { get; init; }
+
+    /// <summary>Identifica a proposta na UI — o mesmo treino pode ter várias propostas (uma por
+    /// semana em atraso), por isso o nome sozinho não chega.</summary>
+    public string Chave => $"{Nome}|{Semana}";
 }
 
 /// <summary>Uma linha da visão geral (um treino) com o preenchimento de cada semana até

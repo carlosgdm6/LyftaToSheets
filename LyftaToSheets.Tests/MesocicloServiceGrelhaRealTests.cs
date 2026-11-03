@@ -53,6 +53,28 @@ public class MesocicloServiceGrelhaRealTests
     }
 
     [Fact]
+    public async Task LerParaImportacaoAsync_DevolveValoresPorSemanaSoDasSemanasComDados()
+    {
+        // 2 blocos x 2 exercícios, 30 semanas genéricas; depois a semana 32 do TREINO B (linhas 8 e 9)
+        // é escrita "por outra instância" — a 31 fica vazia no meio.
+        var gateway = FakeSheetsGateway.GrelhaGrande(numBlocos: 2, nomesExercicios: new[] { "Supino", "Remada" }, semanasPreenchidas: 30);
+        int col32 = SheetGridParser.ColunaDaSemana(32);
+        await gateway.GravarLoteAsync(new[] { (8, col32, " 1x10(72) "), (9, col32, "1x10(73)") });
+        var servico = CriarServico(gateway);
+
+        var treinos = await servico.LerParaImportacaoAsync();
+
+        var a = treinos.Single(t => t.Nome == "TREINO A");
+        var b = treinos.Single(t => t.Nome == "TREINO B");
+        Assert.Equal(Enumerable.Range(1, 30), a.ValoresPorSemana.Keys.Order());
+        Assert.Equal(Enumerable.Range(1, 30).Append(32), b.ValoresPorSemana.Keys.Order());
+        Assert.Equal("3x10(35)", a.ValoresPorSemana[5][3]);
+        Assert.Equal("1x10(72)", b.ValoresPorSemana[32][8]); // espaços à volta são ignorados
+        Assert.Equal("1x10(73)", b.ValoresPorSemana[32][9]);
+        Assert.Equal(33, b.ProximaSemana);
+    }
+
+    [Fact]
     public async Task LerVisaoGeralAsync_ComGrelhaRealDe30SemanasPreenchidas_SemanaAtualChegaA30SemFicarCapada()
     {
         var gateway = FakeSheetsGateway.GrelhaGrande(numBlocos: 4, nomesExercicios: SeteExercicios, semanasPreenchidas: 30);

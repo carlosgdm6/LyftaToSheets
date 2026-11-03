@@ -55,7 +55,10 @@ public class ImportServiceTests
         Assert.Equal(2, previewA.Semana); // TREINO A já tem a semana 1 preenchida na grelha padrão
         Assert.Equal(1, previewA.LyftaWorkoutId);
         Assert.Equal("2025-01-02", previewA.DataLyfta);
-        Assert.Empty(previewA.Avisos);
+        // A semana 1 da grelha padrão ("3x10(30)") não corresponde a nenhum workout do Lyfta → o único
+        // aviso é o de "não identificado"; nenhum aviso de mapeamento (2 exercícios de cada lado).
+        var aviso = Assert.Single(previewA.Avisos);
+        Assert.StartsWith("Não consegui identificar", aviso);
         Assert.Equal(2, previewA.Linhas.Count);
         Assert.Equal("Supino", previewA.Linhas[0].ExercicioFolha);
         Assert.Equal("Supino Reto", previewA.Linhas[0].ExercicioLyfta);
@@ -90,12 +93,43 @@ public class ImportServiceTests
         var workoutA = WorkoutTreinoA(id: 1, data: "2025-01-02");
         lyfta.Workouts.Add(workoutA);
         lyfta.Workouts.Add(WorkoutTreinoBComExercicioExtra());
-        syncState.Definir("TREINO A", semana: 0, workoutA.Id, workoutA.WorkoutPerformDate);
+        // A grelha padrão tem dados na semana 1 de TREINO A — o registo aponta para lá. (Antes usava
+        // semana 0; um registo sem semana já não pode ser confirmado pela posição na folha — ver o
+        // teste seguinte.)
+        syncState.Definir("TREINO A", semana: 1, workoutA.Id, workoutA.WorkoutPerformDate);
 
         var previews = await import.GerarPreviewAsync();
 
         Assert.DoesNotContain(previews, p => p.Nome == "TREINO A");
         Assert.Contains(previews, p => p.Nome == "TREINO B");
+    }
+
+    /// <summary>Registos migrados do formato antigo do sync_state.json não sabem a semana (Semana = 0),
+    /// por isso a folha não os consegue confirmar pela posição — mas, se o conteúdo do workout estiver
+    /// mesmo escrito na folha, é reconhecido por aí e não volta a ser proposto.</summary>
+    [Fact]
+    public async Task GerarPreviewAsync_RegistoAntigoSemSemana_NaoReproposeSeOConteudoJaEstaNaFolha()
+    {
+        var (import, gateway, lyfta, syncState) = CriarCenario();
+        var workoutA = new LyftaWorkout
+        {
+            Id = 1,
+            Title = "TREINO A (PUSH)",
+            WorkoutPerformDate = "2025-01-02",
+            Exercises = new List<LyftaExercise>
+            {
+                // 3x10(30) — exatamente o que a grelha padrão já tem no Supino, semana 1.
+                new() { ExerciseName = "Supino Reto", Sets = Enumerable.Range(0, 3).Select(_ => new LyftaSet { Reps = "10", Weight = "30" }).ToList() },
+                new() { ExerciseName = "Remada Curvada", Sets = new List<LyftaSet> { new() { Reps = "8", Weight = "40" } } },
+            }
+        };
+        lyfta.Workouts.Add(workoutA);
+        await gateway.GravarLoteAsync(new[] { (4, SheetGridParser.ColunaDaSemana(1), "1x8(40)") }); // Remada, semana 1
+        syncState.Definir("TREINO A", semana: 0, workoutA.Id, workoutA.WorkoutPerformDate);
+
+        var previews = await import.GerarPreviewAsync();
+
+        Assert.DoesNotContain(previews, p => p.Nome == "TREINO A");
     }
 
     /// <summary>Reproduz o relato real do utilizador: a app tinha escrito corretamente, mas depois a
@@ -223,5 +257,230 @@ public class ImportServiceTests
         await Assert.ThrowsAsync<InvalidOperationException>(() => import.GravarAsync(previewA));
 
         Assert.Empty(syncState.Registos);
+    }
+
+    // ------------------------------------------------------------------------------------------
+    // Cenários reais de outubro: folha "grande" (TREINO A e B, 2 exercícios cada, 30 semanas já
+    // preenchidas com "3x10(31)".."3x10(60)"). Linhas 1-based: A → 3 (Supino) e 4 (Remada);
+    // B → 8 (Supino) e 9 (Remada). Os workouts do Lyfta usam pesos ≥ 70 para nunca coincidirem por
+    // acaso com as 30 semanas genéricas.
+    // ------------------------------------------------------------------------------------------
+
+    private const int LinhaBSupino = 8;
+    private const int LinhaBRemada = 9;
+
+    private static (ImportService import, FakeSheetsGateway gateway, FakeLyftaClient lyfta, FakeSyncStateStore syncState)
+        CriarCenarioGrelhaReal()
+    {
+        var gateway = FakeSheetsGateway.GrelhaGrande(numBlocos: 2, nomesExercicios: new[] { "Supino", "Remada" }, semanasPreenchidas: 30);
+        var mesociclo = new MesocicloService(gateway, NullLogger<MesocicloService>.Instance);
+        var lyfta = new FakeLyftaClient();
+        var syncState = new FakeSyncStateStore();
+        var import = new ImportService(lyfta, mesociclo, syncState, NullLogger<ImportService>.Instance);
+        return (import, gateway, lyfta, syncState);
+    }
+
+    /// <summary>Workout com 2 exercícios, cada um 1 série de 10 reps a <paramref name="peso"/> kg —
+    /// na folha fica "1x10(peso)" nas duas linhas.</summary>
+    private static LyftaWorkout WorkoutComPeso(long id, string treino, string data, int peso) => new()
+    {
+        Id = id,
+        Title = treino,
+        WorkoutPerformDate = data,
+        Exercises = new List<LyftaExercise>
+        {
+            new() { ExerciseName = "Supino", Sets = new List<LyftaSet> { new() { Reps = "10", Weight = peso.ToString() } } },
+            new() { ExerciseName = "Remada", Sets = new List<LyftaSet> { new() { Reps = "10", Weight = peso.ToString() } } },
+        }
+    };
+
+    /// <summary>Simula outra instância da app (ou o utilizador à mão) a escrever uma semana de TREINO B
+    /// na folha partilhada — sem passar pelo estado local desta instância.</summary>
+    private static Task EscreverSemanaB(FakeSheetsGateway gateway, int semana, string supino, string remada)
+        => gateway.GravarLoteAsync(new[]
+        {
+            (LinhaBSupino, SheetGridParser.ColunaDaSemana(semana), supino),
+            (LinhaBRemada, SheetGridParser.ColunaDaSemana(semana), remada),
+        });
+
+    /// <summary>Bug real 1: passou uma semana sem sincronizar (o token do Google expirou) e entretanto
+    /// houve dois TREINO B. A versão antiga só propunha o mais recente — o de 22/10 perdia-se. Agora
+    /// os dois são propostos, em semanas consecutivas, por ordem cronológica.</summary>
+    [Fact]
+    public async Task GerarPreviewAsync_DoisWorkoutsDoMesmoTreinoDesdeAUltimaSincronizacao_PropoeAmbosEmSemanasConsecutivas()
+    {
+        var (import, _, lyfta, syncState) = CriarCenarioGrelhaReal();
+        lyfta.Workouts.Add(WorkoutComPeso(14, "TREINO A (PUSH)", "2025-10-14", peso: 70));
+        lyfta.Workouts.Add(WorkoutComPeso(23, "TREINO A (PUSH)", "2025-10-23", peso: 74));
+        lyfta.Workouts.Add(WorkoutComPeso(15, "TREINO B (PULL)", "2025-10-15", peso: 71));
+        lyfta.Workouts.Add(WorkoutComPeso(30, "TREINO B (PULL)", "2025-10-30", peso: 73));
+        lyfta.Workouts.Add(WorkoutComPeso(22, "TREINO B (PULL)", "2025-10-22", peso: 72));
+        syncState.Definir("TREINO A", semana: 30, workoutId: 14, "2025-10-14");
+        syncState.Definir("TREINO B", semana: 30, workoutId: 15, "2025-10-15");
+
+        var previews = await import.GerarPreviewAsync();
+
+        // Ordenado por semana; dentro da mesma semana, pela ordem dos blocos na folha.
+        Assert.Equal(
+            new[] { ("TREINO A", 31, 23L), ("TREINO B", 31, 22L), ("TREINO B", 32, 30L) },
+            previews.Select(p => (p.Nome, p.Semana, p.LyftaWorkoutId)));
+        Assert.Equal("1x10(72)", previews[1].Linhas[0].Valor);
+        Assert.Equal("1x10(73)", previews[2].Linhas[0].Valor);
+        Assert.Equal(previews.Count, previews.Select(p => p.Chave).Distinct().Count()); // a UI acompanha o progresso por Chave
+    }
+
+    /// <summary>Continuação do cenário 1: depois de gravar todas as propostas, uma nova sincronização
+    /// não tem nada para propor — e cada workout ficou na sua semana.</summary>
+    [Fact]
+    public async Task GravarAsync_TodasAsPropostasEmAtraso_DepoisNaoHaNadaParaPropor()
+    {
+        var (import, gateway, lyfta, syncState) = CriarCenarioGrelhaReal();
+        lyfta.Workouts.Add(WorkoutComPeso(15, "TREINO B (PULL)", "2025-10-15", peso: 71));
+        lyfta.Workouts.Add(WorkoutComPeso(22, "TREINO B (PULL)", "2025-10-22", peso: 72));
+        lyfta.Workouts.Add(WorkoutComPeso(30, "TREINO B (PULL)", "2025-10-30", peso: 73));
+        syncState.Definir("TREINO B", semana: 30, workoutId: 15, "2025-10-15");
+
+        foreach (var p in await import.GerarPreviewAsync())
+            await import.GravarAsync(p);
+
+        var rows = gateway.Rows.Select(r => (IList<object>)r).ToList();
+        Assert.Equal("1x10(72)", SheetGridParser.ObterValor(rows, LinhaBSupino, SheetGridParser.ColunaDaSemana(31)));
+        Assert.Equal("1x10(73)", SheetGridParser.ObterValor(rows, LinhaBSupino, SheetGridParser.ColunaDaSemana(32)));
+        Assert.Equal(new[] { (22L, 31), (30L, 32) }, syncState.Registos.Select(r => (r.workoutId, r.semana)));
+
+        Assert.Empty(await import.GerarPreviewAsync());
+    }
+
+    /// <summary>Bug real 2: duas instâncias da app (IIS e local), cada uma com o seu sync_state.json.
+    /// A memória local desta diz que TREINO B foi sincronizado pela última vez na semana 30, mas a
+    /// outra instância já escreveu as semanas 31 e 32 com o conteúdo exato dos treinos de 22/10 e
+    /// 30/10. A versão antiga escrevia o de 30/10 OUTRA VEZ na semana 33 (duplicado).</summary>
+    [Fact]
+    public async Task GerarPreviewAsync_SemanasEscritasPorOutraInstancia_NaoProposeNadaParaEsseTreino()
+    {
+        var (import, gateway, lyfta, syncState) = CriarCenarioGrelhaReal();
+        lyfta.Workouts.Add(WorkoutComPeso(15, "TREINO B (PULL)", "2025-10-15", peso: 71));
+        lyfta.Workouts.Add(WorkoutComPeso(22, "TREINO B (PULL)", "2025-10-22", peso: 72));
+        lyfta.Workouts.Add(WorkoutComPeso(30, "TREINO B (PULL)", "2025-10-30", peso: 73));
+        syncState.Definir("TREINO B", semana: 30, workoutId: 15, "2025-10-15");
+        await EscreverSemanaB(gateway, 31, "1x10(72)", "1x10(72)");
+        await EscreverSemanaB(gateway, 32, "1x10(73)", "1x10(73)");
+
+        var previews = await import.GerarPreviewAsync();
+
+        Assert.DoesNotContain(previews, p => p.Nome == "TREINO B");
+    }
+
+    /// <summary>Variante do bug 2 em que esta instância nunca sincronizou nada (estado local vazio) —
+    /// tudo o que está no Lyfta já foi escrito pela outra. Sem a leitura do conteúdo da folha, o mais
+    /// recente seria proposto outra vez.</summary>
+    [Fact]
+    public async Task GerarPreviewAsync_EstadoLocalVazioEWorkoutJaEscritoPorOutraInstancia_NaoProposeNada()
+    {
+        var (import, gateway, lyfta, _) = CriarCenarioGrelhaReal();
+        lyfta.Workouts.Add(WorkoutComPeso(22, "TREINO B (PULL)", "2025-10-22", peso: 72));
+        lyfta.Workouts.Add(WorkoutComPeso(30, "TREINO B (PULL)", "2025-10-30", peso: 73));
+        await EscreverSemanaB(gateway, 31, "1x10(72)", "1x10(72)");
+        await EscreverSemanaB(gateway, 32, "1x10(73)", "1x10(73)");
+
+        var previews = await import.GerarPreviewAsync();
+
+        Assert.Empty(previews);
+    }
+
+    /// <summary>Bug real 3: duas sessões seguidas com conteúdo idêntico (mesmos pesos e reps) e só a
+    /// primeira está na folha. A correspondência por conteúdo não pode "gastar" a mesma semana nas
+    /// duas — a segunda tem de ser proposta.</summary>
+    [Fact]
+    public async Task GerarPreviewAsync_DuasSessoesIguaisESoAPrimeiraNaFolha_PropoeASegunda()
+    {
+        var (import, gateway, lyfta, syncState) = CriarCenarioGrelhaReal();
+        lyfta.Workouts.Add(WorkoutComPeso(15, "TREINO B (PULL)", "2025-10-15", peso: 71));
+        lyfta.Workouts.Add(WorkoutComPeso(22, "TREINO B (PULL)", "2025-10-22", peso: 72));
+        lyfta.Workouts.Add(WorkoutComPeso(30, "TREINO B (PULL)", "2025-10-30", peso: 72)); // igual ao de 22/10
+        syncState.Definir("TREINO B", semana: 30, workoutId: 15, "2025-10-15");
+        await EscreverSemanaB(gateway, 31, "1x10(72)", "1x10(72)"); // só o de 22/10 foi escrito
+
+        var previews = await import.GerarPreviewAsync();
+
+        var previewB = Assert.Single(previews, p => p.Nome == "TREINO B");
+        Assert.Equal(30, previewB.LyftaWorkoutId);
+        Assert.Equal(32, previewB.Semana);
+    }
+
+    /// <summary>Limite da correspondência por conteúdo: tem de coincidir MAIS de metade das linhas. Com
+    /// 2 exercícios, 1 igual não chega — o workout continua a ser proposto (com o aviso de que a
+    /// última semana não foi identificada).</summary>
+    [Fact]
+    public async Task GerarPreviewAsync_SoMetadeDasLinhasIguais_NaoContaComoJaEscrito()
+    {
+        var (import, gateway, lyfta, _) = CriarCenarioGrelhaReal();
+        lyfta.Workouts.Add(WorkoutComPeso(22, "TREINO B (PULL)", "2025-10-22", peso: 72));
+        await EscreverSemanaB(gateway, 31, "1x10(72)", "1x10(99)");
+
+        var previews = await import.GerarPreviewAsync();
+
+        var previewB = Assert.Single(previews, p => p.Nome == "TREINO B");
+        Assert.Equal(22, previewB.LyftaWorkoutId);
+        Assert.Equal(32, previewB.Semana);
+        Assert.Contains(previewB.Avisos, a => a.StartsWith("Não consegui identificar"));
+    }
+
+    /// <summary>A última semana preenchida tem dados que não correspondem a nenhum workout do Lyfta
+    /// (preenchida/editada à mão) e o estado local não tem registo dela: sem âncora, propõe-se só o
+    /// workout mais recente — nunca o histórico todo — com um aviso para o utilizador confirmar.</summary>
+    [Fact]
+    public async Task GerarPreviewAsync_UltimaSemanaNaoIdentificada_PropoeSoOMaisRecenteComAviso()
+    {
+        var (import, _, lyfta, syncState) = CriarCenarioGrelhaReal();
+        lyfta.Workouts.Add(WorkoutComPeso(15, "TREINO B (PULL)", "2025-10-15", peso: 71));
+        lyfta.Workouts.Add(WorkoutComPeso(22, "TREINO B (PULL)", "2025-10-22", peso: 72));
+        lyfta.Workouts.Add(WorkoutComPeso(30, "TREINO B (PULL)", "2025-10-30", peso: 73));
+        // Registo de uma semana ANTIGA não serve de âncora — só a última preenchida (30) conta.
+        syncState.Definir("TREINO B", semana: 29, workoutId: 15, "2025-10-15");
+
+        var previews = await import.GerarPreviewAsync();
+
+        var previewB = Assert.Single(previews, p => p.Nome == "TREINO B");
+        Assert.Equal(30, previewB.LyftaWorkoutId);
+        Assert.Equal(31, previewB.Semana);
+        var aviso = Assert.Single(previewB.Avisos);
+        Assert.StartsWith("Não consegui identificar", aviso);
+        Assert.Contains("semana 30", aviso);
+    }
+
+    /// <summary>Contraprova: quando a âncora é identificada (pelo estado), as propostas não levam o
+    /// aviso de "não identificado".</summary>
+    [Fact]
+    public async Task GerarPreviewAsync_AncoraIdentificada_PropostasSemAvisoDeNaoIdentificado()
+    {
+        var (import, _, lyfta, syncState) = CriarCenarioGrelhaReal();
+        lyfta.Workouts.Add(WorkoutComPeso(15, "TREINO B (PULL)", "2025-10-15", peso: 71));
+        lyfta.Workouts.Add(WorkoutComPeso(22, "TREINO B (PULL)", "2025-10-22", peso: 72));
+        syncState.Definir("TREINO B", semana: 30, workoutId: 15, "2025-10-15");
+
+        var previews = await import.GerarPreviewAsync();
+
+        var previewB = Assert.Single(previews, p => p.Nome == "TREINO B");
+        Assert.Empty(previewB.Avisos);
+    }
+
+    [Fact]
+    public async Task GerarPreviewAsync_UmaCelulaCorrigidaAMaoEmTres_ContinuaAContarComoJaEscrito()
+    {
+        // Folha com 3 exercícios por bloco: 2 de 3 iguais > metade → reconhecido.
+        var gateway = FakeSheetsGateway.GrelhaGrande(numBlocos: 1, nomesExercicios: new[] { "Supino", "Remada", "Prancha" }, semanasPreenchidas: 30);
+        var mesociclo = new MesocicloService(gateway, NullLogger<MesocicloService>.Instance);
+        var lyfta = new FakeLyftaClient();
+        var import = new ImportService(lyfta, mesociclo, new FakeSyncStateStore(), NullLogger<ImportService>.Instance);
+        var workout = WorkoutComPeso(22, "TREINO A (PUSH)", "2025-10-22", peso: 72);
+        workout.Exercises!.Add(new LyftaExercise { ExerciseName = "Prancha", Sets = new List<LyftaSet> { new() { Reps = "10", Weight = "72" } } });
+        lyfta.Workouts.Add(workout);
+        int col = SheetGridParser.ColunaDaSemana(31);
+        await gateway.GravarLoteAsync(new[] { (3, col, "1x10(72)"), (4, col, "1x10(72)"), (5, col, "1x12(72)") }); // Prancha corrigida à mão
+
+        var previews = await import.GerarPreviewAsync();
+
+        Assert.Empty(previews);
     }
 }

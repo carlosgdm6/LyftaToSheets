@@ -24,70 +24,103 @@ public sealed class ImportService
         _log = log;
     }
 
-    /// <summary>Gera uma proposta por treino (A/B/C/D): o workout mais recente do Lyfta que ainda não
-    /// foi sincronizado, colocado na próxima semana livre da folha, com mapeamento por posição.
+    /// <summary>Gera as propostas de sincronização: para cada treino (A/B/C/D), TODOS os workouts do
+    /// Lyfta ainda por sincronizar, por ordem cronológica, colocados em semanas livres consecutivas da
+    /// folha (a partir da próxima semana livre), com mapeamento por posição.
     ///
-    /// A memória local (<see cref="ISyncStateStore"/>) nunca é a última palavra: para cada treino que
-    /// ela diz "já sincronizado", a folha é consultada para confirmar se essa célula ainda tem mesmo
-    /// dados. Se o utilizador a apagar à mão (ex: ao corrigir formatação, ou por engano), deixa de
-    /// contar como sincronizado e o treino volta a ser proposto.</summary>
+    /// "Já sincronizado" = tudo até ao workout escrito na última semana preenchida da folha (ver
+    /// <see cref="IdentificarAncora"/>). A folha tem sempre a última palavra: se o utilizador apagar uma
+    /// semana à mão, o treino volta a ser proposto; se outra instância da app (IIS vs. local) já a
+    /// escreveu, não é escrito outra vez.</summary>
     public async Task<IReadOnlyList<TreinoPreview>> GerarPreviewAsync(CancellationToken ct = default)
     {
         _log.LogInformation("Import: a gerar preview...");
         var workouts = await _lyfta.GetWorkoutsAsync(ct);
         var historico = await _syncState.CarregarAsync(ct);
-
-        // O histórico guarda uma entrada por (treino, semana) — para decidir "já está sincronizado?"
-        // só interessa a semana mais recente de cada treino.
-        var estadoMaisRecente = historico.Values
-            .GroupBy(r => r.Treino)
-            .ToDictionary(g => g.Key, g => g.OrderByDescending(r => r.Semana).First());
-
-        var semanasAVerificar = estadoMaisRecente
-            .Where(kv => kv.Value.Semana > 0)
-            .ToDictionary(kv => kv.Key, kv => kv.Value.Semana);
-        var treinosFolha = await _mesociclo.LerParaImportacaoAsync(semanasAVerificar, ct);
-
-        var estadoEfetivo = new Dictionary<string, TreinoSyncState>(estadoMaisRecente);
-        foreach (var tf in treinosFolha)
-        {
-            if (tf.SemanaVerificadaPreenchida == false && estadoEfetivo.ContainsKey(tf.Nome))
-            {
-                _log.LogInformation(
-                    "Import: {Treino} estava marcado como sincronizado (semana {Semana}) mas a célula já não tem dados — a propor de novo.",
-                    tf.Nome, estadoMaisRecente[tf.Nome].Semana);
-                estadoEfetivo.Remove(tf.Nome);
-            }
-        }
-
-        var candidatos = SyncPlanner.EscolherCandidatos(workouts, estadoEfetivo);
+        var treinosFolha = await _mesociclo.LerParaImportacaoAsync(ct);
 
         var previews = new List<TreinoPreview>();
         foreach (var tf in treinosFolha)
         {
-            if (!candidatos.TryGetValue(tf.Nome, out var w))
+            var porDia = SyncPlanner.PorDiaDeTreino(workouts, tf.Nome);
+            var (ancora, ancoraIdentificada) = IdentificarAncora(tf, porDia, workouts, historico);
+            var lista = SyncPlanner.EscolherPendentes(porDia, ancora);
+            if (lista.Count == 0)
             {
                 _log.LogInformation("Import: {Treino} — sem workout novo para este treino, ignorado.", tf.Nome);
                 continue;
             }
 
-            var (linhas, avisos) = MapearPosicional(tf.Exercicios, w.Exercises);
-
-            _log.LogInformation("Import: {Treino} — proposta para a semana {Semana} ({Linhas} linhas).",
-                tf.Nome, tf.ProximaSemana, linhas.Count);
-
-            previews.Add(new TreinoPreview
+            int semana = tf.ProximaSemana;
+            foreach (var w in lista)
             {
-                Nome = tf.Nome,
-                Semana = tf.ProximaSemana,
-                DataLyfta = w.WorkoutPerformDate,
-                LyftaWorkoutId = w.Id,
-                Linhas = linhas,
-                Avisos = avisos
-            });
+                var (linhas, avisos) = MapearPosicional(tf.Exercicios, w.Exercises);
+                if (!ancoraIdentificada)
+                    avisos.Add($"Não consegui identificar que treino do Lyfta está na semana {tf.ProximaSemana - 1} da folha " +
+                               "(preenchida à mão ou editada?). Confirma que este treino ainda não está escrito antes de gravar.");
+
+                _log.LogInformation("Import: {Treino} — proposta para a semana {Semana} ({Linhas} linhas, treino de {Data}).",
+                    tf.Nome, semana, linhas.Count, w.WorkoutPerformDate);
+
+                previews.Add(new TreinoPreview
+                {
+                    Nome = tf.Nome,
+                    Semana = semana,
+                    DataLyfta = w.WorkoutPerformDate,
+                    LyftaWorkoutId = w.Id,
+                    Linhas = linhas,
+                    Avisos = avisos
+                });
+                semana++;
+            }
         }
+
+        // Por semana primeiro (a ordem em que o utilizador fez os treinos), e dentro da semana pela
+        // ordem dos blocos na folha — OrderBy é estável.
+        previews = previews.OrderBy(p => p.Semana).ToList();
         _log.LogInformation("Import: {Count} propostas geradas.", previews.Count);
         return previews;
+    }
+
+    /// <summary>Descobre que workout do Lyfta está escrito na ÚLTIMA semana preenchida deste treino — é
+    /// a âncora a partir da qual tudo o que vem depois está por sincronizar. Só olha para essa semana
+    /// (nunca para semanas antigas: uma correspondência antiga levaria a re-propor o histórico todo).
+    ///  1) o estado local, se tiver registo dessa semana e a célula ainda tiver dados;
+    ///  2) senão, o conteúdo da folha (apanha o que outra instância da app, ou o utilizador, escreveu).
+    /// Devolve <c>identificada = false</c> se a semana tem dados mas nenhum workout lhes corresponde —
+    /// nesse caso só se propõe o mais recente, com aviso.</summary>
+    private (LyftaWorkout? ancora, bool identificada) IdentificarAncora(
+        TreinoImport tf, IReadOnlyList<LyftaWorkout> porDia, IReadOnlyList<LyftaWorkout> todos,
+        IReadOnlyDictionary<string, TreinoSyncState> historico)
+    {
+        int ultimaSemana = tf.ProximaSemana - 1;
+        if (!tf.ValoresPorSemana.TryGetValue(ultimaSemana, out var valores))
+            return (null, true); // folha vazia para este treino — não há nada a identificar
+
+        if (historico.TryGetValue(TreinoSyncState.Chave(tf.Nome, ultimaSemana), out var registo))
+        {
+            // Procura em todos (não só em porDia, que guarda um lançamento por dia): a âncora só conta pelo dia.
+            var porEstado = todos.FirstOrDefault(w => w.Id == registo.UltimoWorkoutId);
+            if (porEstado is not null) return (porEstado, true);
+        }
+
+        var porConteudo = SyncPlanner.IdentificarWorkoutDaSemana(porDia, w =>
+        {
+            var (linhas, _) = MapearPosicional(tf.Exercicios, w.Exercises);
+            var comValor = linhas.Where(l => !string.IsNullOrWhiteSpace(l.Valor)).ToList();
+            int iguais = comValor.Count(l => valores.TryGetValue(l.Linha, out var v) && v == l.Valor.Trim());
+            return (iguais, comValor.Count);
+        });
+        if (porConteudo is not null)
+        {
+            _log.LogInformation("Import: {Treino} — semana {Semana} identificada pelo conteúdo da folha (treino de {Data}).",
+                tf.Nome, ultimaSemana, porConteudo.WorkoutPerformDate);
+            return (porConteudo, true);
+        }
+
+        _log.LogWarning("Import: {Treino} — não consegui identificar que workout está na semana {Semana}; só o mais recente será proposto.",
+            tf.Nome, ultimaSemana);
+        return (null, false);
     }
 
     /// <summary>Grava uma proposta na folha (uma semana de um treino) e, SÓ DEPOIS de a escrita ter

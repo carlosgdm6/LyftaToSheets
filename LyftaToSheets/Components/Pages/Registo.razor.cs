@@ -17,7 +17,7 @@ public partial class Registo
     private string? _erro;
     private IReadOnlyList<TreinoPreview>? _previews;
     private readonly HashSet<string> _gravados = new();
-    private string? _aGravarNome;
+    private string? _aGravarChave;
 
     private int _treinosSincronizadosSessao;
     private int _semanaMaisAlta;
@@ -143,7 +143,7 @@ public partial class Registo
     {
         _fase = Fase.Carregando;
         _gravados.Clear();
-        _aGravarNome = null;
+        _aGravarChave = null;
         StateHasChanged();
 
         try
@@ -179,7 +179,7 @@ public partial class Registo
         {
             _previews = _proximaPrevia;
             _gravados.Clear();
-            _aGravarNome = null;
+            _aGravarChave = null;
             _fase = Fase.Confirmacao;
             StateHasChanged();
             return;
@@ -201,12 +201,12 @@ public partial class Registo
         _gravadosNesteSync = 0;
         foreach (var p in _previews)
         {
-            _aGravarNome = p.Nome;
+            _aGravarChave = p.Chave;
             StateHasChanged();
             try
             {
                 await Import.GravarAsync(p);
-                _gravados.Add(p.Nome);
+                _gravados.Add(p.Chave);
                 _semanaMaisAlta = Math.Max(_semanaMaisAlta, p.Semana);
                 gravadosAgora++;
                 _gravadosNesteSync = gravadosAgora;
@@ -215,7 +215,7 @@ public partial class Registo
             catch (Exception ex)
             {
                 await ConsolaErroAsync($"Falha ao gravar {p.Nome}", ex);
-                _aGravarNome = null;
+                _aGravarChave = null;
                 _erro = gravadosAgora > 0
                     ? $"{gravadosAgora} de {_previews.Count} treinos foram gravados antes de um erro. {ex.Message}"
                     : ex.Message;
@@ -226,7 +226,7 @@ public partial class Registo
             }
             StateHasChanged();
         }
-        _aGravarNome = null;
+        _aGravarChave = null;
 
         await ConsolaAsync($"Sincronização concluída: {gravadosAgora} treino(s) gravado(s).");
         _fase = Fase.Concluido;
