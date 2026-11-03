@@ -6,14 +6,168 @@ namespace LyftaToSheets.Tests;
 
 public class SyncPlannerTests
 {
-    private static readonly IReadOnlyDictionary<string, TreinoSyncState> EstadoVazio =
-        new Dictionary<string, TreinoSyncState>();
-
     private static LyftaWorkout Workout(long id, string titulo, string data)
         => new() { Id = id, Title = titulo, WorkoutPerformDate = data };
 
+    private static IReadOnlyList<long> Ids(IEnumerable<LyftaWorkout> workouts) => workouts.Select(w => w.Id).ToList();
+
+    // ---------------------------------------------------------------- EscolherPendentes
+
     [Fact]
-    public void EscolherCandidatos_TreinosQueAtravessamFronteiraDeSemanaIso_SaoAmbosEscolhidos()
+    public void EscolherPendentes_SemAncora_DevolveSoOMaisRecenteENuncaOHistoricoInteiro()
+    {
+        // Primeira utilização, ou folha vazia/não identificada: não se pode despejar meses de
+        // histórico do Lyfta na folha — só o mais recente.
+        var porDia = new[]
+        {
+            Workout(1, "TREINO A", "2025-01-02"),
+            Workout(2, "TREINO A", "2025-01-09"),
+            Workout(3, "TREINO A", "2025-01-16"),
+        };
+
+        var pendentes = SyncPlanner.EscolherPendentes(porDia, ancora: null);
+
+        Assert.Equal(new long[] { 3 }, Ids(pendentes));
+    }
+
+    [Fact]
+    public void EscolherPendentes_SemWorkouts_DevolveVazio()
+    {
+        Assert.Empty(SyncPlanner.EscolherPendentes(Array.Empty<LyftaWorkout>(), ancora: null));
+        Assert.Empty(SyncPlanner.EscolherPendentes(Array.Empty<LyftaWorkout>(), Workout(1, "TREINO A", "2025-01-02")));
+    }
+
+    /// <summary>Bug real (cenário 1): passou uma semana sem sincronizar e entretanto houve dois
+    /// TREINO B. A versão antiga só propunha o mais recente — o intermédio perdia-se para sempre.</summary>
+    [Fact]
+    public void EscolherPendentes_DoisWorkoutsDepoisDaAncora_DevolveAmbosPorOrdemCronologica()
+    {
+        var porDia = SyncPlanner.PorDiaDeTreino(new List<LyftaWorkout>
+        {
+            Workout(30, "TREINO B (PULL)", "2025-10-30"), // propositadamente fora de ordem
+            Workout(15, "TREINO B (PULL)", "2025-10-15"), // âncora (última semana escrita)
+            Workout(22, "TREINO B (PULL)", "2025-10-22"), // o que a versão antiga saltava
+            Workout(8, "TREINO B (PULL)", "2025-10-08"),  // anterior à âncora
+        }, "TREINO B");
+
+        var pendentes = SyncPlanner.EscolherPendentes(porDia, ancora: porDia.Single(w => w.Id == 15));
+
+        Assert.Equal(new long[] { 22, 30 }, Ids(pendentes));
+    }
+
+    [Fact]
+    public void EscolherPendentes_AncoraEOMaisRecente_NaoHaNadaPendente()
+    {
+        // Conteúdo igual em semanas diferentes não interessa: decide-se pela identidade da âncora.
+        var antigo = Workout(100, "TREINO A", "2025-01-02");
+        var recente = Workout(200, "TREINO A", "2025-01-09");
+
+        Assert.Empty(SyncPlanner.EscolherPendentes(new[] { antigo, recente }, ancora: recente));
+
+        // Um workout GENUINAMENTE novo volta a aparecer — e o antigo não é ressuscitado.
+        var novo = Workout(300, "TREINO A", "2025-01-16");
+        Assert.Equal(new long[] { 300 }, Ids(SyncPlanner.EscolherPendentes(new[] { antigo, recente, novo }, ancora: recente)));
+    }
+
+    [Fact]
+    public void EscolherPendentes_AncoraNumDiaComDoisLancamentos_ODiaInteiroContaComoSincronizado()
+    {
+        // A âncora (registada pela app) foi o lançamento das 08:00; PorDiaDeTreino guarda o das
+        // 18:00 desse mesmo dia — não pode ser proposto como "novo".
+        var manha = Workout(1, "TREINO A", "2025-01-02T08:00:00");
+        var tarde = Workout(2, "TREINO A", "2025-01-02T18:00:00");
+        var seguinte = Workout(3, "TREINO A", "2025-01-09T10:00:00");
+        var porDia = SyncPlanner.PorDiaDeTreino(new[] { manha, tarde, seguinte }, "TREINO A");
+
+        var pendentes = SyncPlanner.EscolherPendentes(porDia, ancora: manha);
+
+        Assert.Equal(new long[] { 3 }, Ids(pendentes));
+    }
+
+    [Fact]
+    public void EscolherPendentes_AncoraComDataInvalida_CaiParaSoOMaisRecente()
+    {
+        var porDia = new[]
+        {
+            Workout(1, "TREINO A", "2025-01-02"),
+            Workout(2, "TREINO A", "2025-01-09"),
+        };
+
+        var pendentes = SyncPlanner.EscolherPendentes(porDia, ancora: Workout(99, "TREINO A", "data-invalida"));
+
+        Assert.Equal(new long[] { 2 }, Ids(pendentes));
+    }
+
+    // ---------------------------------------------------------------- IdentificarWorkoutDaSemana
+
+    /// <summary>Função de comparação dos testes: (iguais, total) fixo por workout.</summary>
+    private static Func<LyftaWorkout, (int iguais, int total)> Comparacao(IReadOnlyDictionary<long, (int, int)> porId)
+        => w => porId[w.Id];
+
+    [Fact]
+    public void IdentificarWorkoutDaSemana_EscolheOQueTemMaisLinhasIguais()
+    {
+        var porDia = new[]
+        {
+            Workout(15, "TREINO B", "2025-10-15"),
+            Workout(22, "TREINO B", "2025-10-22"),
+            Workout(30, "TREINO B", "2025-10-30"),
+        };
+        var comparacao = Comparacao(new Dictionary<long, (int, int)> { [15] = (4, 7), [22] = (7, 7), [30] = (5, 7) });
+
+        var w = SyncPlanner.IdentificarWorkoutDaSemana(porDia, comparacao);
+
+        Assert.Equal(22, w?.Id);
+    }
+
+    /// <summary>Cenário 3: duas sessões seguidas com conteúdo idêntico. Em empate fica o mais antigo —
+    /// assim o mais recente continua a ser proposto em vez de se perder em silêncio.</summary>
+    [Fact]
+    public void IdentificarWorkoutDaSemana_EmpateEntreSessoesIguais_FicaOMaisAntigo()
+    {
+        var porDia = new[]
+        {
+            Workout(22, "TREINO B", "2025-10-22"),
+            Workout(30, "TREINO B", "2025-10-30"),
+        };
+        var comparacao = Comparacao(new Dictionary<long, (int, int)> { [22] = (2, 2), [30] = (2, 2) });
+
+        var w = SyncPlanner.IdentificarWorkoutDaSemana(porDia, comparacao);
+
+        Assert.Equal(22, w?.Id);
+    }
+
+    [Theory]
+    [InlineData(1, 2)] // exatamente metade não chega
+    [InlineData(3, 7)]
+    [InlineData(0, 0)] // workout sem nenhum valor a comparar
+    public void IdentificarWorkoutDaSemana_MetadeOuMenosDasLinhasIguais_DevolveNull(int iguais, int total)
+    {
+        var porDia = new[] { Workout(1, "TREINO A", "2025-01-02") };
+
+        var w = SyncPlanner.IdentificarWorkoutDaSemana(porDia, _ => (iguais, total));
+
+        Assert.Null(w);
+    }
+
+    [Fact]
+    public void IdentificarWorkoutDaSemana_MaisDeMetadeIguais_ToleraCelulasCorrigidasAMao()
+    {
+        var porDia = new[] { Workout(1, "TREINO A", "2025-01-02") };
+
+        Assert.Equal(1, SyncPlanner.IdentificarWorkoutDaSemana(porDia, _ => (2, 3))?.Id);
+    }
+
+    [Fact]
+    public void IdentificarWorkoutDaSemana_SemWorkouts_DevolveNull()
+    {
+        Assert.Null(SyncPlanner.IdentificarWorkoutDaSemana(Array.Empty<LyftaWorkout>(), _ => (1, 1)));
+    }
+
+    // ---------------------------------------------------------------- PorDiaDeTreino
+
+    [Fact]
+    public void PorDiaDeTreino_TreinosQueAtravessamFronteiraDeSemanaIso_CadaUmTemOSeu()
     {
         // TREINO A à quinta-feira, TREINO B ao domingo da semana ISO seguinte. A versão antiga
         // ("semana ISO mais recente entre todos os treinos") só devolvia um dos dois, porque
@@ -31,46 +185,8 @@ public class SyncPlannerTests
             Workout(2, "TREINO B (PULL)", dataDomingoSemanaSeguinte),
         };
 
-        var candidatos = SyncPlanner.EscolherCandidatos(workouts, EstadoVazio);
-
-        Assert.Equal(2, candidatos.Count);
-        Assert.True(candidatos.ContainsKey("TREINO A"));
-        Assert.True(candidatos.ContainsKey("TREINO B"));
-        Assert.Equal(1, candidatos["TREINO A"].Id);
-        Assert.Equal(2, candidatos["TREINO B"].Id);
-    }
-
-    [Fact]
-    public void EscolherCandidatos_ConteudoIgualEmSemanasDiferentes_NaoDaFalsoPositivoNemFalsoNegativo()
-    {
-        // A versão antiga decidia "já gravado" comparando o TEXTO da célula — repetir o mesmo
-        // peso/reps duas semanas seguidas dava falso positivo e saltava o treino novo.
-        var antigo = Workout(100, "TREINO A", "2025-01-02");
-        var recente = Workout(200, "TREINO A", "2025-01-09"); // mesmo treino, conteúdo "igual", mais recente
-
-        // 1) Com estado vazio, escolhe o mais recente (Id 200).
-        var candidatosIniciais = SyncPlanner.EscolherCandidatos(new[] { antigo, recente }, EstadoVazio);
-        Assert.True(candidatosIniciais.ContainsKey("TREINO A"));
-        Assert.Equal(200, candidatosIniciais["TREINO A"].Id);
-
-        // 2) Simula o RegistarAsync desse workout (Id 200) — construção do estado tal como o
-        // JsonSyncStateStore guardaria.
-        var estadoAposRegistar = new Dictionary<string, TreinoSyncState>
-        {
-            ["TREINO A"] = new TreinoSyncState { Treino = "TREINO A", Semana = 9, UltimoWorkoutId = 200, UltimoWorkoutData = "2025-01-09" }
-        };
-
-        // 3) Repetindo a escolha com os MESMOS workouts (incluindo o antigo, de conteúdo igual),
-        // não deve voltar a propor nada para TREINO A — o workout mais recente já foi sincronizado.
-        var candidatosRepetidos = SyncPlanner.EscolherCandidatos(new[] { antigo, recente }, estadoAposRegistar);
-        Assert.False(candidatosRepetidos.ContainsKey("TREINO A"));
-
-        // 4) Um workout GENUINAMENTE novo (Id diferente, data mais recente) para o mesmo treino
-        // volta a aparecer como candidato.
-        var novo = Workout(300, "TREINO A", "2025-01-16");
-        var candidatosComNovo = SyncPlanner.EscolherCandidatos(new[] { antigo, recente, novo }, estadoAposRegistar);
-        Assert.True(candidatosComNovo.ContainsKey("TREINO A"));
-        Assert.Equal(300, candidatosComNovo["TREINO A"].Id);
+        Assert.Equal(new long[] { 1 }, Ids(SyncPlanner.EscolherPendentes(SyncPlanner.PorDiaDeTreino(workouts, "TREINO A"), null)));
+        Assert.Equal(new long[] { 2 }, Ids(SyncPlanner.EscolherPendentes(SyncPlanner.PorDiaDeTreino(workouts, "TREINO B"), null)));
     }
 
     [Fact]
@@ -106,7 +222,7 @@ public class SyncPlannerTests
     }
 
     [Fact]
-    public void EscolherCandidatos_IgnoraWorkoutsComTituloNaoReconhecidoSemRebentar()
+    public void PorDiaDeTreino_IgnoraWorkoutsComTituloNaoReconhecidoSemRebentar()
     {
         var workouts = new List<LyftaWorkout>
         {
@@ -115,15 +231,11 @@ public class SyncPlannerTests
             Workout(3, "TREINO C (LEGS)", "2025-01-04"),
         };
 
-        var candidatos = SyncPlanner.EscolherCandidatos(workouts, EstadoVazio);
-
-        Assert.Single(candidatos);
-        Assert.True(candidatos.ContainsKey("TREINO C"));
-        Assert.Equal(3, candidatos["TREINO C"].Id);
+        Assert.Equal(new long[] { 3 }, Ids(SyncPlanner.PorDiaDeTreino(workouts, "TREINO C")));
     }
 
     [Fact]
-    public void EscolherCandidatos_IgnoraWorkoutsComDataInvalidaSemRebentar()
+    public void PorDiaDeTreino_IgnoraWorkoutsComDataInvalidaSemRebentar()
     {
         var workouts = new List<LyftaWorkout>
         {
@@ -131,8 +243,9 @@ public class SyncPlannerTests
             Workout(2, "TREINO A", ""),
         };
 
-        var candidatos = SyncPlanner.EscolherCandidatos(workouts, EstadoVazio);
+        var porDia = SyncPlanner.PorDiaDeTreino(workouts, "TREINO A");
 
-        Assert.Empty(candidatos);
+        Assert.Empty(porDia);
+        Assert.Empty(SyncPlanner.EscolherPendentes(porDia, null));
     }
 }

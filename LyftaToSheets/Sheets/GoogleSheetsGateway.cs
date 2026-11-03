@@ -83,6 +83,16 @@ public sealed class GoogleSheetsGateway : ISheetsGateway
         {
             return await acao(svc);
         }
+        catch (Exception ex) when (EhTokenInvalido(ex) && !_env.IsDevelopment())
+        {
+            // Em produção não há browser para reautenticar: apagar o token_store aqui só destruía a
+            // pista e deixava a app morta em silêncio (foi o que aconteceu no IIS a 28/10). Falha alto.
+            _log.LogError(ex, "Google: token inválido/expirado (invalid_grant) em produção.");
+            _sheets = null; // para um token_store novo copiado para o servidor ser lido sem reciclar o app pool
+            throw new InvalidOperationException(
+                "O token do Google expirou ou foi revogado e este ambiente (produção) não consegue reautenticar " +
+                "sozinho. Autentica localmente (dotnet run) e copia a pasta 'token_store' para este servidor.", ex);
+        }
         catch (Exception ex) when (EhTokenInvalido(ex))
         {
             _log.LogWarning(ex, "Google: token inválido/expirado (invalid_grant). A limpar e a autenticar de novo...");

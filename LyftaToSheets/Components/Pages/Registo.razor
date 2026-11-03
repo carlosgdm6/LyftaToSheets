@@ -116,8 +116,8 @@
         <div class="preview-list">
             @foreach (var p in _previews)
             {
-                var gravado = _gravados.Contains(p.Nome);
-                var ativo = _aGravarNome == p.Nome;
+                var gravado = _gravados.Contains(p.Chave);
+                var ativo = _aGravarChave == p.Chave;
                 <div class="preview-card @(ativo ? "ativo" : "") @(gravado ? "concluido" : "")">
                     <div class="preview-head">
                         <span class="preview-nome">@p.Nome</span>
