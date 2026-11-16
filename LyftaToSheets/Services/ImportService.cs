@@ -88,20 +88,62 @@ public sealed class ImportService
     ///  1) o estado local, se tiver registo dessa semana e a célula ainda tiver dados;
     ///  2) senão, o conteúdo da folha (apanha o que outra instância da app, ou o utilizador, escreveu).
     /// Devolve <c>identificada = false</c> se a semana tem dados mas nenhum workout lhes corresponde —
-    /// nesse caso só se propõe o mais recente, com aviso.</summary>
+    /// nesse caso só se propõe o mais recente, com aviso.
+    ///
+    /// Semanas repetidas: se a última semana resolve para o MESMO workout que a(s) semana(s) anterior(es)
+    /// — semana copiada à mão da anterior, ou duas sessões com conteúdo idêntico — cada semana
+    /// preenchida "gasta" um workout, por isso a âncora avança um dia de treino por cada repetição.
+    /// Caso real: semana 34 de C/D copiada à mão da 33; os treinos de 06/11 e 07/11 já estavam
+    /// "representados" pela 34 e eram propostos (mal) para a 35.</summary>
     private (LyftaWorkout? ancora, bool identificada) IdentificarAncora(
         TreinoImport tf, IReadOnlyList<LyftaWorkout> porDia, IReadOnlyList<LyftaWorkout> todos,
         IReadOnlyDictionary<string, TreinoSyncState> historico)
     {
         int ultimaSemana = tf.ProximaSemana - 1;
-        if (!tf.ValoresPorSemana.TryGetValue(ultimaSemana, out var valores))
+        if (!tf.ValoresPorSemana.ContainsKey(ultimaSemana))
             return (null, true); // folha vazia para este treino — não há nada a identificar
 
-        if (historico.TryGetValue(TreinoSyncState.Chave(tf.Nome, ultimaSemana), out var registo))
+        var ancora = WorkoutDaSemana(tf, ultimaSemana, porDia, todos, historico);
+        if (ancora is null)
+        {
+            _log.LogWarning("Import: {Treino} — não consegui identificar que workout está na semana {Semana}; só o mais recente será proposto.",
+                tf.Nome, ultimaSemana);
+            return (null, false);
+        }
+
+        int repeticoes = 0;
+        for (int s = ultimaSemana - 1; s >= 1 && tf.ValoresPorSemana.ContainsKey(s); s--)
+        {
+            var anterior = WorkoutDaSemana(tf, s, porDia, todos, historico);
+            if (anterior is null || !MesmoDia(anterior, ancora)) break;
+            repeticoes++;
+        }
+        if (repeticoes == 0) return (ancora, true);
+
+        int idx = -1;
+        for (int i = 0; i < porDia.Count; i++)
+            if (MesmoDia(porDia[i], ancora)) { idx = i; break; }
+        if (idx < 0) return (ancora, true);
+
+        var avancada = porDia[Math.Min(idx + repeticoes, porDia.Count - 1)];
+        _log.LogInformation("Import: {Treino} — semana {Semana} repete o workout de {Data} ({N} semanas iguais); conta como o treino de {Avancada}.",
+            tf.Nome, ultimaSemana, ancora.WorkoutPerformDate, repeticoes + 1, avancada.WorkoutPerformDate);
+        return (avancada, true);
+    }
+
+    /// <summary>Que workout está escrito numa semana preenchida da folha: estado local primeiro (se a
+    /// célula ainda tiver dados), depois o conteúdo. Null se nenhum corresponde.</summary>
+    private LyftaWorkout? WorkoutDaSemana(
+        TreinoImport tf, int semana, IReadOnlyList<LyftaWorkout> porDia, IReadOnlyList<LyftaWorkout> todos,
+        IReadOnlyDictionary<string, TreinoSyncState> historico)
+    {
+        if (!tf.ValoresPorSemana.TryGetValue(semana, out var valores)) return null;
+
+        if (historico.TryGetValue(TreinoSyncState.Chave(tf.Nome, semana), out var registo))
         {
             // Procura em todos (não só em porDia, que guarda um lançamento por dia): a âncora só conta pelo dia.
             var porEstado = todos.FirstOrDefault(w => w.Id == registo.UltimoWorkoutId);
-            if (porEstado is not null) return (porEstado, true);
+            if (porEstado is not null) return porEstado;
         }
 
         var porConteudo = SyncPlanner.IdentificarWorkoutDaSemana(porDia, w =>
@@ -112,15 +154,18 @@ public sealed class ImportService
             return (iguais, comValor.Count);
         });
         if (porConteudo is not null)
-        {
             _log.LogInformation("Import: {Treino} — semana {Semana} identificada pelo conteúdo da folha (treino de {Data}).",
-                tf.Nome, ultimaSemana, porConteudo.WorkoutPerformDate);
-            return (porConteudo, true);
-        }
+                tf.Nome, semana, porConteudo.WorkoutPerformDate);
+        return porConteudo;
+    }
 
-        _log.LogWarning("Import: {Treino} — não consegui identificar que workout está na semana {Semana}; só o mais recente será proposto.",
-            tf.Nome, ultimaSemana);
-        return (null, false);
+    private static bool MesmoDia(LyftaWorkout a, LyftaWorkout b)
+    {
+        if (a.Id == b.Id) return true;
+        var ci = System.Globalization.CultureInfo.InvariantCulture;
+        return DateTime.TryParse(a.WorkoutPerformDate, ci, System.Globalization.DateTimeStyles.None, out var da)
+            && DateTime.TryParse(b.WorkoutPerformDate, ci, System.Globalization.DateTimeStyles.None, out var db)
+            && da.Date == db.Date;
     }
 
     /// <summary>Grava uma proposta na folha (uma semana de um treino) e, SÓ DEPOIS de a escrita ter

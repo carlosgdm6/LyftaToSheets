@@ -408,6 +408,28 @@ public class ImportServiceTests
         Assert.Equal(32, previewB.Semana);
     }
 
+    /// <summary>Caso real (semana 34 de C/D): o utilizador copiou à mão a semana anterior em vez de
+    /// sincronizar. A semana copiada "gasta" o workout seguinte; como não há mais nenhum, não se propõe
+    /// nada — antes esse workout era proposto para a semana a seguir à copiada.</summary>
+    [Fact]
+    public async Task GerarPreviewAsync_UltimaSemanaCopiadaDaAnterior_ContaComoOWorkoutSeguinte()
+    {
+        var (import, gateway, lyfta, syncState) = CriarCenarioGrelhaReal();
+        lyfta.Workouts.Add(WorkoutComPeso(15, "TREINO B (PULL)", "2025-10-15", peso: 71));
+        lyfta.Workouts.Add(WorkoutComPeso(22, "TREINO B (PULL)", "2025-10-22", peso: 72));
+        lyfta.Workouts.Add(WorkoutComPeso(30, "TREINO B (PULL)", "2025-10-30", peso: 73));
+        syncState.Definir("TREINO B", semana: 31, workoutId: 22, "2025-10-22");
+        await EscreverSemanaB(gateway, 31, "1x10(72)", "1x10(72)");
+        await EscreverSemanaB(gateway, 32, "1x10(72)", "1x10(72)"); // copiada à mão da 31
+
+        Assert.DoesNotContain(await import.GerarPreviewAsync(), p => p.Nome == "TREINO B");
+
+        // O próximo workout novo vai para a semana 33.
+        lyfta.Workouts.Add(WorkoutComPeso(40, "TREINO B (PULL)", "2025-11-06", peso: 74));
+        var previewB = Assert.Single(await import.GerarPreviewAsync(), p => p.Nome == "TREINO B");
+        Assert.Equal((40L, 33), (previewB.LyftaWorkoutId, previewB.Semana));
+    }
+
     /// <summary>Limite da correspondência por conteúdo: tem de coincidir MAIS de metade das linhas. Com
     /// 2 exercícios, 1 igual não chega — o workout continua a ser proposto (com o aviso de que a
     /// última semana não foi identificada).</summary>
